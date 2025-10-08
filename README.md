@@ -1,53 +1,27 @@
-# Dashboard de Carregadores
+﻿# Carregadores - Projeto Ãšnico
 
-Dashboard em tempo real para monitoramento de carregadores.
+## Desenvolvimento (sem Docker)
+1. Backend
+   - Python 3.11+
+   - cd backend
+   - python -m venv .venv && .\.venv\Scripts\activate
+   - pip install -r requirements.txt
+   - python -m uvicorn backend.main:app --reload --port 8000
+2. Frontend
+   - Node 20+
+   - cd frontend
+   - 
+pm install
+   - 
+pm run dev
 
-## Estrutura
+Acesse: http://localhost:5173 (frontend) e http://localhost:8000/health (backend)
 
-- **Frontend**: React + Vite + TypeScript
-- **Backend**: FastAPI + Python
+## Desenvolvimento com Docker
+- docker compose up --build
+- Frontend: http://localhost:5173
+- Backend: http://localhost:8000
 
-## Métricas Disponíveis
-
-### Estatísticas Gerais
-- Ocupação Atual (%)
-- Tempo Médio Ocupados
-- Tempo Médio Disponíveis
-
-### Ranking de Técnicos
-- Ranking filtrado por período
-- Mostra tickets atribuídos por técnico
-
-### Lista de Carregadores
-Tabela com informações em tempo real:
-- Nome do carregador
-- Status (Ocupado/Disponível)
-- Localização (prédio)
-- Tempo atribuído ao ticket
-- ID do ticket
-- Categoria do problema
-
-## Executar Localmente
-
-### Backend
-```bash
-cd apps/carregadores/backend
-python -m uvicorn main:app --reload --host 127.0.0.1 --port 8001
-```
-
-### Frontend
-```bash
-cd apps/carregadores/frontend
-npm install
-npm run dev
-```
-
-O frontend estará disponível em `http://localhost:5001/`
-
-## Padrão Visual
-
-Segue o mesmo padrão dos dashboards DTIC e Manutenção:
-- Header azul (#0E4C8C)
-- Cards de métricas em azul (#5A9BD4)
-- Layout responsivo com Tailwind CSS
-- Componentes Radix UI para interface
+## VariÃ¡veis
+- Frontend: VITE_API_BASE_URL (default: http://localhost:8000)
+- Backend: CORS ajustado para localhost:5001 e localhost:5173
