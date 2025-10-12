@@ -1,19 +1,38 @@
 from pydantic import BaseModel
-from typing import Optional, Literal
+from typing import Optional, List
 
-class ChargerStats(BaseModel):
-    ocupacao_atual: float
-    tempo_medio_ocupado: float
-    tempo_medio_disponivel: float
+# Nova regra e modelos, alinhados ao plano: fonte oficial = Item_Ticket
+
+class CarregadorItem(BaseModel):
+    id: int
+    nome: str
+    location: Optional[str]
+    ocupado: bool
+    desde: Optional[str]
+    ticket_id: Optional[int]
+    # Referência para disponíveis: último ticket fechado/solucionado
+    ref_date: Optional[str]
+    ref_ticket_id: Optional[int]
+    tempo_disponivel_min: Optional[int]
+
+class CarregadorTicket(BaseModel):
+    id: int
+    status: int
+    name: Optional[str]
+    date: Optional[str]
+    time_spent: Optional[int]
+
+class CarregadorListaResponse(BaseModel):
+    itens: List[CarregadorItem]
+    qtd_vinculos: int
+    tempo_consulta_ms: int
+    p95_ms: Optional[int]
+
+class CarregadorRankingItem(BaseModel):
+    id: int
+    nome: str
+    tickets_atribuidos: int
 
 class TechnicianRankingItem(BaseModel):
     tecnico: str
     tickets_atribuidos: int
-
-class ChargerItem(BaseModel):
-    nome: str
-    status: Literal['ocupado', 'disponivel']
-    localizacao: str
-    tempo_atribuido: Optional[int]
-    ticket_id: Optional[str]
-    categoria: Optional[str]

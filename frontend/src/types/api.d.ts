@@ -1,7 +1,14 @@
-export interface ChargerStats {
-  ocupacao_atual: number;
-  tempo_medio_ocupado: number;
-  tempo_medio_disponivel: number;
+export interface ChargerItem {
+  id: number;
+  nome: string;
+  status: 'ocupado' | 'disponivel';
+  localizacao: string | null;
+  tempo_atribuido: number | null;
+  // Minutos disponíveis quando o carregador está livre
+  tempo_disponivel: number | null;
+  ticket_id: number | null;
+  // Referência para disponíveis: data do último fechado/solucionado
+  ref_date?: string | null;
 }
 
 export interface TechnicianRankingItem {
@@ -9,11 +16,8 @@ export interface TechnicianRankingItem {
   tickets_atribuidos: number;
 }
 
-export interface ChargerItem {
+export interface CarregadorRankingItem {
+  id: number;
   nome: string;
-  status: 'ocupado' | 'disponivel';
-  localizacao: string;
-  tempo_atribuido: number | null;
-  ticket_id: string | null;
-  categoria: string | null;
+  tickets_atribuidos: number;
 }

@@ -16,16 +16,8 @@ export default defineConfig({
   },
   server: {
     host: '0.0.0.0',
-    port: 5000,
+    port: 5181,
     strictPort: true,
-    proxy: {
-      '/api': {
-        target: 'http://127.0.0.1:8001',
-        changeOrigin: true,
-      },
-    },
-    hmr: {
-      clientPort: 443,
-    },
+    // HMR padrão usará a mesma porta do servidor; remover clientPort inválido
   },
 });

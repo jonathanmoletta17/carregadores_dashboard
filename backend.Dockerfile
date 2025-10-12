@@ -16,7 +16,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY . /app
 
 # ExposiÃ§Ã£o
-EXPOSE 8000
+EXPOSE 8010
 
 # ExecuÃ§Ã£o
-CMD [ python, -m, uvicorn, apps.carregadores.backend.main:app, --host, 0.0.0.0, --port, 8000]
+CMD [ python, -m, uvicorn, apps.carregadores.backend.main:app, --host, 0.0.0.0, --port, 8010]

@@ -32,16 +32,25 @@ setup_logging()
 load_env_files()
 
 from backend.api import carregadores_router
+from backend.logic.carregadores_logic import get_carregadores
 
 app = FastAPI(title="Dashboard Carregadores")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        "http://localhost:5000",
+        "http://127.0.0.1:5000",
         "http://localhost:5001",
         "http://127.0.0.1:5001",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
+        "http://localhost:5175",
+        "http://127.0.0.1:5175",
+        "http://localhost:5181",
+        "http://127.0.0.1:5181",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -52,4 +61,12 @@ app.include_router(carregadores_router.router)
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok"}
+    itens_resp = get_carregadores()
+    occ = sum(1 for it in itens_resp.itens if it.ocupado)
+    return {
+        "status": "ok",
+        "force_entity_id": os.environ.get("FORCE_ENTITY_ID"),
+        "glpi_occupied_status": os.environ.get("GLPI_OCCUPIED_STATUS", "2,3,4"),
+        "qtd_carregadores": len(itens_resp.itens),
+        "qtd_ocupados": occ,
+    }
