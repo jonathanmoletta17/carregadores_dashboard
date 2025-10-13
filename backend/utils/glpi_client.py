@@ -3,7 +3,7 @@ import json
 from urllib.parse import urlencode
 import requests
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Union, Tuple
 
 
 @dataclass
@@ -24,38 +24,6 @@ class GLPIQuery:
     forcedisplay: List[str] = field(default_factory=list)
     limit: int = 50
     offset: int = 0
-
-    def to_params(self) -> Dict[str, Any]:
-        params: Dict[str, Any] = {}
-        # encode criteria[i][field|searchtype|value|link]
-        for i, c in enumerate(self.criteria):
-            params[f"criteria[{i}][field]"] = c.field
-            params[f"criteria[{i}][searchtype]"] = c.operator
-            params[f"criteria[{i}][value]"] = (
-                c.value if isinstance(c.value, (str, int)) else str(c.value)
-            )
-            if c.link:
-                params[f"criteria[{i}][link]"] = c.link
-            if c.meta:
-                params[f"criteria[{i}][meta]"] = "true"
-            if c.itemtype:
-                params[f"criteria[{i}][itemtype]"] = c.itemtype
-        # encode forcedisplay[i]
-        for i, f in enumerate(self.forcedisplay):
-            params[f"forcedisplay[{i}]"] = f
-        params["range"] = f"{self.offset}-{self.offset + self.limit}"
-        return params
-
-    def to_curl(self, base_url: str, session_token: Optional[str] = None) -> str:
-        # base_url deve incluir /apirest.php; aqui acrescentamos apenas /search/...
-        url = f"{base_url.rstrip('/')}/search/{self.resource}"
-        headers = []
-        if session_token:
-            headers.append(f"-H \"Session-Token: {session_token}\"")
-        # build query string
-        qp = self.to_params()
-        qstr = "&".join(f"{k}={str(v)}" for k, v in qp.items())
-        return f"curl -s \"{url}?{qstr}\" {' '.join(headers)}"
 
 
 class GLPIClient:
@@ -84,6 +52,11 @@ class GLPIClient:
         self.timeout = int(os.environ.get("GLPI_HTTP_TIMEOUT", "15"))
         # Habilitar busca recursiva em subentidades por padrão
         self.with_subentities = os.environ.get("GLPI_SEARCH_WITH_SUBENTITIES", "1") == "1"
+        # Cache leve de listSearchOptions por (token,itemtype)
+        self._search_options_cache: Dict[Tuple[str, str], Dict[str, int]] = {}
+
+    class GLPIValidationError(Exception):
+        pass
 
     def occupied_status_values(self) -> List[str]:
         """Lê GLPI_OCCUPIED_STATUS do ambiente e retorna lista de strings.
@@ -103,26 +76,6 @@ class GLPIClient:
         b = self._raw_base.rstrip("/")
         return b if b.endswith("/apirest.php") else f"{b}/apirest.php"
 
-    def build_init_session_curl(self, get_full_session: bool = False) -> str:
-        url = f"{self.base_url.rstrip('/')}/initSession"
-        q = "?get_full_session=true" if get_full_session else ""
-        # Conforme docs GLPI, initSession é GET com Authorization user_token.
-        return (
-            "curl -s -X GET "
-            "-H 'Content-Type: application/json' "
-            f"-H \"Authorization: user_token {self.user_token}\" "
-            f"-H \"App-Token: {self.app_token}\" "
-            f"\"{url}{q}\""
-        )
-
-    def build_list_search_options_curl(self, itemtype: Optional[str] = None, session_token: Optional[str] = None) -> str:
-        """Retorna cURL para listar opções de busca (campos) do itemtype."""
-        it = itemtype or self.itemtype_carregador
-        url = f"{self.base_url.rstrip('/')}/listSearchOptions/{it}"
-        headers = [f"-H \"App-Token: {self.app_token}\""]
-        if session_token:
-            headers.append(f"-H \"Session-Token: {session_token}\"")
-        return f"curl -s {' '.join(headers)} \"{url}\""
 
     # -------- Chamadas reais ---------
     def _headers(self, session_token: Optional[str] = None) -> Dict[str, str]:
@@ -183,29 +136,196 @@ class GLPIClient:
         r.raise_for_status()
         return r.json()
 
+    def _get_search_options_map(self, itemtype: str, session_token: str) -> Dict[str, int]:
+        """Retorna um mapa {field_literal: id_int} usando cache por (token,itemtype)."""
+        key = (session_token, itemtype)
+        if key in self._search_options_cache:
+            return self._search_options_cache[key]
+        opts = self.list_search_options(itemtype, session_token)
+        mapping: Dict[str, int] = {}
+        if isinstance(opts, dict):
+            for k, v in opts.items():
+                try:
+                    if isinstance(v, dict) and "field" in v and str(k).isdigit():
+                        mapping[str(v["field"])]= int(k)
+                except Exception:
+                    continue
+        elif isinstance(opts, list):
+            for v in opts:
+                try:
+                    if isinstance(v, dict) and "field" in v and "id" in v:
+                        vid = v["id"]
+                        if isinstance(vid, int) or (isinstance(vid, str) and vid.isdigit()):
+                            mapping[str(v["field"])]= int(vid)
+                except Exception:
+                    continue
+        self._search_options_cache[key] = mapping
+        return mapping
+
+    def _resolve_field_id(self, itemtype: str, literal_or_id: Union[str, int], session_token: str) -> int:
+        """Aceita ID numérico (str/int) ou literal de campo; retorna ID int.
+        Lança GLPIValidationError se literal não existir no itemtype.
+        """
+        # Já é número?
+        if isinstance(literal_or_id, int):
+            return literal_or_id
+        s = str(literal_or_id)
+        if s.isdigit():
+            return int(s)
+        mapping = self._get_search_options_map(itemtype, session_token)
+        if s in mapping:
+            return mapping[s]
+        raise GLPIClient.GLPIValidationError(f"Campo '{s}' não encontrado em listSearchOptions de '{itemtype}'")
+
+    def _to_params_with_ids(self, query: GLPIQuery, session_token: str) -> Dict[str, Any]:
+        """Normaliza criteria[].field e forcedisplay[] para IDs inteiros, validando contra listSearchOptions.
+        - criteria[].field: valida em c.itemtype quando presente; caso contrário, no recurso da query.
+        - forcedisplay[]: valida no recurso da query, remove inválidos silenciosamente e garante 'id' se vazio.
+        """
+        params: Dict[str, Any] = {}
+        # criteria
+        for i, c in enumerate(query.criteria):
+            owner_itemtype = c.itemtype if c.itemtype else query.resource
+            try:
+                fid = self._resolve_field_id(owner_itemtype, c.field, session_token)
+            except GLPIClient.GLPIValidationError:
+                # Critério com literal inválido deve falhar cedo
+                raise
+            params[f"criteria[{i}][field]"] = fid
+            params[f"criteria[{i}][searchtype]"] = c.operator
+            # value encoding: support dict for 'between' and sequences for 'in'
+            if isinstance(c.value, dict) and c.operator.lower() == "between":
+                begin = str(c.value.get("begin", ""))
+                end = str(c.value.get("end", ""))
+                params[f"criteria[{i}][value][begin]"] = begin
+                params[f"criteria[{i}][value][end]"] = end
+            elif isinstance(c.value, (list, tuple, set)):
+                params[f"criteria[{i}][value]"] = ",".join(str(v) for v in c.value)
+            else:
+                params[f"criteria[{i}][value]"] = c.value if isinstance(c.value, (str, int)) else str(c.value)
+            if c.link:
+                params[f"criteria[{i}][link]"] = c.link
+            if c.meta:
+                params[f"criteria[{i}][meta]"] = "true"
+            if c.itemtype:
+                params[f"criteria[{i}][itemtype]"] = c.itemtype
+        # forcedisplay
+        cleaned_fd: List[int] = []
+        for f in query.forcedisplay:
+            try:
+                cleaned_fd.append(self._resolve_field_id(query.resource, f, session_token))
+            except GLPIClient.GLPIValidationError:
+                continue
+        if not cleaned_fd:
+            # Tentar incluir o ID principal
+            try:
+                cleaned_fd.append(self._resolve_field_id(query.resource, "id", session_token))
+            except GLPIClient.GLPIValidationError:
+                pass
+        for i, fid in enumerate(cleaned_fd):
+            params[f"forcedisplay[{i}]"] = fid
+        # range
+        params["range"] = f"{query.offset}-{query.offset + query.limit}"
+        return params
+
+    def validate_query_fields(self, query: GLPIQuery, session_token: str) -> None:
+        """Validação enxuta: garante que todos os criteria[].field existam.
+        Para forcedisplay, apenas tenta resolução e ignora inválidos.
+        Lança GLPIValidationError se algum criterion tiver literal ausente.
+        """
+        for c in query.criteria:
+            owner_itemtype = c.itemtype if c.itemtype else query.resource
+            self._resolve_field_id(owner_itemtype, c.field, session_token)
+        # forcedisplay: best-effort (não levanta exceção)
+        for f in query.forcedisplay:
+            try:
+                self._resolve_field_id(query.resource, f, session_token)
+            except GLPIClient.GLPIValidationError:
+                continue
+
     def search(self, query: GLPIQuery, session_token: str) -> Any:
         url = f"{self.base_url.rstrip('/')}/search/{query.resource}"
-        params = query.to_params()
+        # Validação enxuta antes da chamada HTTP
+        try:
+            self.validate_query_fields(query, session_token)
+        except GLPIClient.GLPIValidationError as e:
+            # Mapear para retorno legível: estrutura semelhante ao GLPI (lista/dict), sem 400
+            return {"data": [], "validation_error": str(e)}
+        params = self._to_params_with_ids(query, session_token)
         if self.with_subentities:
             params["withsubentities"] = "1"
         r = requests.get(url, headers=self._headers(session_token), params=params, timeout=self.timeout)
         r.raise_for_status()
         return r.json()
 
-    # ---- Entidades e diagnóstico ----
-    def get_active_entities(self, session_token: str) -> Any:
-        url = f"{self.base_url.rstrip('/')}/getActiveEntities"
-        r = requests.get(url, headers=self._headers(session_token), timeout=self.timeout)
-        if r.status_code != 200:
-            return {}
-        return r.json()
+    def build_tickets_por_periodo_meta_por_carregador_query(
+        self,
+        inicio: str,
+        fim: str,
+        carregador_id: Union[str, int],
+        session_token: Optional[str] = None,
+        date_field_name: str = "date",
+    ) -> GLPIQuery:
+        """Consulta Tickets por período com filtros meta em Item_Ticket:
+        - Item_Ticket.itemtype == PluginGenericobjectCarregador
+        - Item_Ticket.items_id == carregador_id
+        Campo de data aplicado em Ticket (date|date_mod|closedate|solvedate).
+        """
+        # Usar literais de campos e delegar resolução para o validador
+        df_lower = str(date_field_name).lower()
+        if df_lower not in {"date", "date_mod", "closedate", "solvedate"}:
+            df_lower = "date"
+        date_field_literal = df_lower
 
-    def get_my_entities(self, session_token: str) -> Any:
-        url = f"{self.base_url.rstrip('/')}/getMyEntities"
-        r = requests.get(url, headers=self._headers(session_token), timeout=self.timeout)
-        if r.status_code != 200:
-            return {}
-        return r.json()
+        begin = f"{inicio} 00:00:00" if inicio else None
+        end = f"{fim} 23:59:59" if fim else None
+
+        criteria: List[GLPICriterion] = []
+        if begin or end:
+            criteria.append(
+                GLPICriterion(
+                    field=date_field_literal,
+                    operator="between",
+                    value={"begin": begin or "", "end": end or ""},
+                )
+            )
+        criteria.append(
+            GLPICriterion(
+                field="itemtype",
+                operator="equals",
+                value=self.itemtype_carregador,
+                meta=True,
+                itemtype="Item_Ticket",
+            )
+        )
+        criteria.append(
+            GLPICriterion(
+                field="items_id",
+                operator="equals",
+                value=str(carregador_id),
+                link="AND",
+                meta=True,
+                itemtype="Item_Ticket",
+            )
+        )
+
+        # Deduplicar forcedisplay (usar literais)
+        fd = ["id", "id", date_field_literal]
+        seen: Dict[str, bool] = {}
+        forcedisplay = []
+        for x in fd:
+            sx = str(x)
+            if seen.get(sx):
+                continue
+            seen[sx] = True
+            forcedisplay.append(sx)
+        return GLPIQuery(
+            resource="Ticket",
+            criteria=criteria,
+            forcedisplay=forcedisplay,
+            limit=999,
+        )
+
 
     def list_item_tickets_for_ticket(self, ticket_id: Union[str, int], session_token: str) -> List[Dict[str, Any]]:
         """Lista vínculos Item_Ticket de um Ticket via sub-recurso oficial.
@@ -226,19 +346,6 @@ class GLPIClient:
         except Exception:
             return []
 
-    def get_item_ticket_by_id(self, item_ticket_id: Union[str, int], session_token: str) -> Dict[str, Any]:
-        """Obtém detalhes de um Item_Ticket específico (inclui date_creation/date_mod)."""
-        try:
-            url = f"{self.base_url.rstrip('/')}/Item_Ticket/{int(str(item_ticket_id))}"
-            r = requests.get(url, headers=self._headers(session_token), timeout=self.timeout)
-            if r.status_code != 200:
-                return {}
-            js = r.json() or {}
-            if isinstance(js, dict):
-                return js
-            return {}
-        except Exception:
-            return {}
 
     def search_item_ticket_dates_by_id(self, item_ticket_id: Union[str, int], session_token: str) -> Dict[str, Any]:
         """Busca um Item_Ticket via /search para expor date_creation/date_mod."""
@@ -492,32 +599,6 @@ class GLPIClient:
 
         return GLPIQuery(resource="Ticket", criteria=criteria, forcedisplay=forcedisplay, limit=1000)
 
-    def sample_item_ticket_itemtypes(self, session_token: str, limit: int = 100) -> List[str]:
-        """Coleta amostras dos valores de Item_Ticket.itemtype para diagnosticar nomenclatura usada.
-        Retorna lista única de strings encontradas.
-        """
-        try:
-            itemtype_id = self.get_search_option_id("Item_Ticket", "itemtype", session_token) or "itemtype"
-            q = GLPIQuery(resource="Item_Ticket", criteria=[], forcedisplay=[itemtype_id, "itemtype"], limit=limit)
-            res = self.search(q, session_token)
-        except Exception:
-            return []
-        rows: List[Dict[str, Any]] = []
-        if isinstance(res, dict) and isinstance(res.get("data"), list):
-            rows = [r for r in res.get("data") if isinstance(r, dict)]
-        elif isinstance(res, list):
-            rows = [r for r in res if isinstance(r, dict)]
-        vals: List[str] = []
-        seen = set()
-        for r in rows:
-            v = r.get(itemtype_id) or r.get("itemtype")
-            if v is None:
-                continue
-            s = str(v)
-            if s not in seen:
-                seen.add(s)
-                vals.append(s)
-        return vals
 
     def build_tickets_ativos_meta_por_carregador_query(self, carregador_id: Union[str, int], session_token: Optional[str] = None) -> GLPIQuery:
         """Busca tickets ativos associados ao Carregador via meta Item_Ticket.items_id.
@@ -569,79 +650,7 @@ class GLPIClient:
         ]
         return GLPIQuery(resource="Ticket", criteria=criteria, forcedisplay=forcedisplay, limit=999)
 
-    def build_log_item_ticket_dates_query(self, item_ticket_id: Union[str, int], session_token: Optional[str] = None) -> GLPIQuery:
-        """Busca logs associados a um Item_Ticket específico para obter a data de criação/modificação do vínculo."""
-        itemtype_id = "131"   # Log.itemtype
-        items_id_id = "13"    # Log.items_id
-        date_id = "15"        # Log.date
-        id_id = "1"           # Log.id
-        if session_token:
-            # Nota: em algumas instalações, o itemtype em Log é texto literal do item afetado
-            itemtype_id = self.get_search_option_id("Log", "itemtype", session_token) or itemtype_id
-            items_id_id = self.get_search_option_id("Log", "items_id", session_token) or items_id_id
-            date_id = self.get_search_option_id("Log", "date", session_token) or date_id
-            id_id = self.get_search_option_id("Log", "id", session_token) or id_id
-        criteria = [
-            GLPICriterion(field=itemtype_id, operator="equals", value="Item_Ticket"),
-            GLPICriterion(field=items_id_id, operator="equals", value=int(str(item_ticket_id)), link="AND"),
-        ]
-        forcedisplay = [id_id, date_id, "id", "date", itemtype_id, items_id_id, "itemtype", "items_id"]
-        return GLPIQuery(resource="Log", criteria=criteria, forcedisplay=forcedisplay, limit=50)
 
     # Removido: buscas por campo custom Carregador. Fonte oficial passa a ser apenas Item_Ticket.
 
     # Removido: filtro direto por campo custom.
-
-    def build_tickets_abertos_meta_por_carregador_query(
-        self, carregador_id: Union[str, int], session_token: Optional[str] = None
-    ) -> GLPIQuery:
-        """Busca tickets abertos associados ao Carregador via meta (Item_Ticket) por items_id.
-        Adiciona dois critérios meta:
-        - Item_Ticket.itemtype == PluginGenericobjectCarregador
-        - Item_Ticket.items_id == <carregador_id>
-        """
-        itemtype_id_item_ticket = "131"  # Item_Ticket.itemtype
-        items_id_id_item_ticket = "13"    # Item_Ticket.items_id
-        status_id = "12"                  # Ticket.status
-        ticket_id_id = "2"               # Ticket.id
-        name_id = "1"                    # Ticket.name
-        if session_token:
-            itemtype_id_item_ticket = self.get_search_option_id("Item_Ticket", "itemtype", session_token) or itemtype_id_item_ticket
-            items_id_id_item_ticket = self.get_search_option_id("Item_Ticket", "items_id", session_token) or items_id_id_item_ticket
-            status_id = self.get_search_option_id("Ticket", "status", session_token) or status_id
-            ticket_id_id = self.get_search_option_id("Ticket", "id", session_token) or ticket_id_id
-            name_id = self.get_search_option_id("Ticket", "name", session_token) or name_id
-
-        criteria = [
-            GLPICriterion(field=itemtype_id_item_ticket, operator="equals", value=self.itemtype_carregador, meta=True, itemtype="Item_Ticket"),
-            GLPICriterion(field=items_id_id_item_ticket, operator="equals", value=str(carregador_id), link="AND", meta=True, itemtype="Item_Ticket"),
-            GLPICriterion(field=status_id, operator="notequals", value="solved", link="AND"),
-        ]
-        forcedisplay = [ticket_id_id, name_id, status_id]
-        return GLPIQuery(resource="Ticket", criteria=criteria, forcedisplay=forcedisplay, limit=999)
-
-    def build_location_get_curl(self, location_id: Union[str, int], session_token: Optional[str] = None) -> str:
-        url = f"{self.base_url.rstrip('/')}/Location/{location_id}"
-        headers = []
-        if session_token:
-            headers.append(f"-H \"Session-Token: {session_token}\"")
-        return f"curl -s {' '.join(headers)} \"{url}\""
-
-    def build_user_get_curl(self, user_id: Union[str, int], session_token: Optional[str] = None) -> str:
-        url = f"{self.base_url.rstrip('/')}/User/{user_id}"
-        headers = []
-        if session_token:
-            headers.append(f"-H \"Session-Token: {session_token}\"")
-        return f"curl -s {' '.join(headers)} \"{url}\""
-
-    def build_change_active_entities_curl(self, entities_id: Union[str, int], session_token: Optional[str] = None) -> str:
-        url = f"{self.base_url.rstrip('/')}/changeActiveEntities"
-        headers = []
-        if session_token:
-            headers.append(f"-H \"Session-Token: {session_token}\"")
-        headers.append(f"-H \"App-Token: {self.app_token}\"")
-        return (
-            "curl -s -X GET "
-            + " ".join(headers)
-            + f" \"{url}?entities_id={entities_id}&session_write=true\""
-        )

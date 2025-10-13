@@ -1,0 +1,4 @@
+﻿URL=http://10.72.30.39/sis/apirest.php/search/Item_Ticket?criteria[0][field]=131&criteria[0][searchtype]=equals&criteria[0][value]=PluginGenericobjectCarregador&criteria[0][meta]=true&criteria[0][itemtype]=Item_Ticket&criteria[1][field]=13&criteria[1][searchtype]=equals&criteria[1][value]=4&criteria[1][meta]=true&criteria[1][itemtype]=Item_Ticket&forcedisplay[]=1&forcedisplay[]=3&forcedisplay[]=13&forcedisplay[]=15&forcedisplay[]=16&forcedisplay[]=id&forcedisplay[]=tickets_id&forcedisplay[]=items_id&forcedisplay[]=date_creation&forcedisplay[]=date_mod&range=0-200&withsubentities=1
+STATUS=200
+BODY=
+{"totalcount":2,"count":2,"sort":["1"],"order":["ASC"],"data":[{"3":4021,"13":"4","131":"PluginGenericobjectCarregador"},{"3":4170,"13":"4","131":"PluginGenericobjectCarregador"}],"content-range":"0-1/2"}

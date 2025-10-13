@@ -33,11 +33,24 @@ OCCUPIED_STATUS = _occupied_status_from_env()
 def _parse_dt(dt_str: Optional[str]) -> Optional[datetime]:
     if not dt_str:
         return None
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+    s = dt_str.strip()
+    # Tentar ISO diretamente (normalizando 'Z' como UTC)
+    try:
+        s_iso = s.replace("Z", "+00:00")
+        # fromisoformat aceita 'YYYY-MM-DD HH:MM:SS' e 'YYYY-MM-DDTHH:MM:SS'
+        dt = datetime.fromisoformat(s_iso.replace(" ", "T"))
+        # Garantir retorno sempre "naive" para evitar TypeError em comparações
+        return dt.replace(tzinfo=None)
+    except Exception:
+        pass
+    # Fallback: tentar alguns formatos comuns sem timezone
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"):
         try:
-            return datetime.strptime(dt_str, fmt)
-        except ValueError:
+            s2 = s.replace("Z", "").strip()
+            return datetime.strptime(s2, fmt)
+        except Exception:
             continue
+    # Falhou: retornar None
     return None
 
 def _find_last_ref_for_carregador(client: GLPIClient, token: str, carregador_id: int) -> Tuple[Optional[str], Optional[int]]:
@@ -112,20 +125,24 @@ def _start_session() -> Dict[str, Any]:
     except Exception:
         logger.exception("Failed to initialize GLPI session")
         return {"client": client, "token": None}
-    # Opcional: forçar entidade ativa via env
-    force_entity = os.environ.get("FORCE_ENTITY_ID")
-    if client.change_entity_enabled and force_entity:
-        try:
-            # Invoca changeActiveEntities se necessário
-            url = f"{client.base_url.rstrip('/')}/changeActiveEntities"
-            token = session.get("session_token") if isinstance(session, dict) else None
-            # Conforme contrato da API, usar GET com params para alterar a entidade ativa
-            params = {"entities_id": int(force_entity), "session_write": "true"}
-            r = requests.get(url, headers=client._headers(token), params=params, timeout=client.timeout)
-            r.raise_for_status()
-        except requests.exceptions.RequestException:
-            logger.warning("Failed to change active entity to %s", force_entity)
-    token = session.get("session_token") if isinstance(session, dict) else None
+    # Extrair token com fallback para formatos alternativos do GLPI
+    token: Optional[str] = None
+    if isinstance(session, dict):
+        token = session.get("session_token") or (session.get("session") or {}).get("token")
+
+    # Opcional: alterar entidade ativa se configurado via ambiente
+    try:
+        if token and os.environ.get("GLPI_CHANGE_ENTITY", "0") == "1":
+            ent_id = os.environ.get("FORCE_ENTITY_ID")
+            if ent_id and ent_id.strip().isdigit():
+                url = f"{client.base_url.rstrip('/')}/changeActiveEntities"
+                params = {"entities_id": int(ent_id), "session_write": "true"}
+                r = requests.get(url, headers=client._headers(token), params=params, timeout=client.timeout)
+                if r.status_code != 200:
+                    logger.warning("changeActiveEntities HTTP %s for entities_id=%s", r.status_code, ent_id)
+    except Exception:
+        logger.warning("Failed to change active entities; continuing")
+
     return {"client": client, "token": token}
 
 
@@ -183,42 +200,6 @@ def _get_active_entity_ids(client: GLPIClient, token: Optional[str]) -> List[int
         return []
 
 
-def _get_my_entity_ids(client: GLPIClient, token: Optional[str]) -> List[int]:
-    """Obtém IDs das entidades acessíveis ao usuário (getMyEntities)."""
-    if not token:
-        return []
-    try:
-        url = f"{client.base_url.rstrip('/')}/getMyEntities"
-        r = requests.get(url, headers=client._headers(token), timeout=client.timeout)
-        if r.status_code != 200:
-            return []
-        js = r.json() or {}
-        out: List[int] = []
-        if isinstance(js, list):
-            for e in js:
-                eid_raw = e.get("id")
-                if eid_raw is not None:
-                    try:
-                        eid = int(eid_raw)
-                        out.append(eid)
-                    except (ValueError, TypeError):
-                        pass
-        elif isinstance(js, dict):
-            ents = js.get("myentities") or js.get("entities") or []
-            if isinstance(ents, list):
-                for e in ents:
-                    eid_raw2 = e.get("id")
-                    if eid_raw2 is not None:
-                        try:
-                            out.append(int(eid_raw2))
-                        except (ValueError, TypeError):
-                            pass
-        return out
-    except requests.exceptions.RequestException:
-        logger.warning("Failed to get my entities")
-        return []
-
-
 def _safe_search_rows(client: GLPIClient, query: Any, token: Optional[str]) -> List[Dict[str, Any]]:
     """Executa busca no GLPI e normaliza resposta para lista de dicts.
     Em caso de erro (HTTP 4xx/5xx ou exceções), retorna lista vazia.
@@ -266,7 +247,7 @@ def get_carregadores() -> CarregadorListaResponse:
     total_links = 0
 
     # Lista todos os carregadores diretamente (GET itemtype), evitando ambiguidades do /search
-    raw = client.get_all_items(client.itemtype_carregador, range_param="0-499", only_id=False, session_token=token)
+    raw = client.get_all_items(client.itemtype_carregador, range_param="0-999", only_id=False, session_token=token)
     carregadores_rows: List[Dict[str, Any]] = []
     if isinstance(raw, dict) and isinstance(raw.get("data"), list):
         carregadores_rows = [r for r in raw.get("data") if isinstance(r, dict)]
@@ -302,41 +283,7 @@ def get_carregadores() -> CarregadorListaResponse:
 
     carregadores_rows = [r for r in carregadores_rows if _row_is_valid(r)]
 
-    # Fallback simples de entidade: se não houver itens, tenta outras entidades acessíveis
-    if not carregadores_rows:
-        force_entity_env = os.environ.get("FORCE_ENTITY_ID")
-        try:
-            preferred = int(force_entity_env) if force_entity_env and force_entity_env.isdigit() else None
-        except Exception:
-            preferred = None
-        my_ents = _get_my_entity_ids(client, token)
-        # Define ordem: se 1 está preferida, tenta 24; se 24 preferida, tenta 1; caso contrário, tenta todas exceto a preferida
-        fallback_order: List[int] = []
-        if preferred == 1 and 24 in my_ents:
-            fallback_order = [24]
-        elif preferred == 24 and 1 in my_ents:
-            fallback_order = [1]
-        else:
-            fallback_order = [e for e in my_ents if e != preferred]
-        for eid in fallback_order:
-            try:
-                url = f"{client.base_url.rstrip('/')}/changeActiveEntities"
-                params = {"entities_id": int(eid), "session_write": "true"}
-                r2 = requests.get(url, headers=client._headers(token), params=params, timeout=client.timeout)
-                if r2.status_code == 200:
-                    # Recarrega lista com nova entidade ativa
-                    raw2 = client.get_all_items(client.itemtype_carregador, range_param="0-499", only_id=False, session_token=token)
-                    tmp_rows: List[Dict[str, Any]] = []
-                    if isinstance(raw2, dict) and isinstance(raw2.get("data"), list):
-                        tmp_rows = [r for r in raw2.get("data") if isinstance(r, dict)]
-                    elif isinstance(raw2, list):
-                        tmp_rows = [r for r in raw2 if isinstance(r, dict)]
-                    tmp_rows = [r for r in tmp_rows if _row_is_valid(r)]
-                    if tmp_rows:
-                        carregadores_rows = tmp_rows
-                        break
-            except requests.exceptions.RequestException:
-                logger.warning("Failed to change active entity during fallback to %s", eid)
+    # Removido: alteração dinâmica de entidade ativa via changeActiveEntities para evitar efeitos colaterais
 
     # Opcional: permitir whitelist explícita por IDs (ALLOWED_CARREGADORES_IDS="1,2,3")
     allowed_ids_env = os.environ.get("ALLOWED_CARREGADORES_IDS")
@@ -353,6 +300,9 @@ def get_carregadores() -> CarregadorListaResponse:
             carregadores_rows = [r for r in carregadores_rows if str(r.get("id")).isdigit() and int(str(r.get("id"))) in allowed_set]
 
     itens: List[CarregadorItem] = []
+
+    # Cache simples de rótulos de localização para evitar chamadas repetidas
+    location_cache: Dict[int, Optional[str]] = {}
 
     for row in carregadores_rows:
         t0 = time.time()
@@ -371,84 +321,17 @@ def get_carregadores() -> CarregadorListaResponse:
                 loc_id_int = int(locations_id)
         except (ValueError, TypeError):
             loc_id_int = None
-        location_label = _get_location_label(client, token, loc_id_int) if loc_id_int else None
+        if loc_id_int is not None:
+            if loc_id_int in location_cache:
+                location_label = location_cache[loc_id_int]
+            else:
+                location_label = _get_location_label(client, token, loc_id_int)
+                location_cache[loc_id_int] = location_label
+        else:
+            location_label = None
 
-        # Vínculos do carregador
-        qlinks = client.build_item_ticket_por_carregador_query(cid, token)
-        links_list = _safe_search_rows(client, qlinks, token)
-        # Mapear chaves numéricas reais de Item_Ticket
-        tickets_id_key = client.get_search_option_id("Item_Ticket", "tickets_id", token) or "3"
-        date_mod_key = client.get_search_option_id("Item_Ticket", "date_mod", token) or "16"
-        date_creation_key = client.get_search_option_id("Item_Ticket", "date_creation", token) or "15"
-        total_links += len(links_list)
-
-        # Tickets ativos por meta (filtra status ∈ OCCUPIED_STATUS)
-        qt = client.build_tickets_ativos_meta_por_carregador_query(cid, token)
-        ativo_tickets: List[CarregadorTicket] = []
-        tickets_rows: List[Dict[str, Any]] = _safe_search_rows(client, qt, token)
-        if tickets_rows:
-            for t in tickets_rows:
-                try:
-                    tid_raw2 = t.get("id")
-                    status_raw2 = t.get("status")
-                    if tid_raw2 is None or status_raw2 is None:
-                        continue
-                    ativo_tickets.append(
-                        CarregadorTicket(
-                            id=int(tid_raw2),
-                            status=int(status_raw2),
-                            name=t.get("name"),
-                            # Priorizar data de modificação do Ticket
-                            date=t.get("date_mod") or t.get("date"),
-                            time_spent=int(t.get("actiontime")) if t.get("actiontime") is not None else None,
-                        )
-                    )
-                except (ValueError, TypeError):
-                    continue
-        # Fallback: se meta não retornar, buscar por vínculos Item_Ticket e validar status
-        if not ativo_tickets and links_list:
-            for lk in links_list:
-                tid_val3 = lk.get("tickets_id") or lk.get(tickets_id_key)
-                if tid_val3 is None:
-                    continue
-                try:
-                    tid3 = int(tid_val3)
-                except (ValueError, TypeError):
-                    continue
-                try:
-                    url = f"{client.base_url.rstrip('/')}/Ticket/{tid3}"
-                    r = requests.get(url, headers=client._headers(token), timeout=client.timeout)
-                    if r.status_code != 200:
-                        continue
-                    t = r.json() or {}
-                    st_raw3 = t.get("status")
-                    try:
-                        st3 = int(st_raw3) if st_raw3 is not None else None
-                    except (ValueError, TypeError):
-                        st3 = None
-                    if st3 is not None and st3 in OCCUPIED_STATUS:
-                        since = (
-                            lk.get("date_mod")
-                            or lk.get(date_mod_key)
-                            or lk.get("date_creation")
-                            or lk.get(date_creation_key)
-                            or t.get("date")
-                        )
-                        ativo_tickets.append(
-                            CarregadorTicket(
-                                id=tid3,
-                                status=st3,
-                                name=t.get("name"),
-                                date=since,
-                                time_spent=None,
-                            )
-                        )
-                except requests.exceptions.RequestException as e:
-                    logger.warning("Failed to fetch Ticket %s: %s", tid3, e)
-                    continue
-
-        # Reutiliza a lógica consolidada de tickets para obter datas de atribuição reais
-        tickets_do_carregador = get_carregador_tickets(cid)
+        # Reutiliza a lógica consolidada de tickets, compartilhando a mesma sessão/token
+        tickets_do_carregador = get_carregador_tickets_with_session(client, token, cid)
         ocupado = len(tickets_do_carregador) > 0
         desde: Optional[str] = None
         ticket_id: Optional[int] = None
@@ -465,7 +348,10 @@ def get_carregadores() -> CarregadorListaResponse:
             # Política: mostrar o mais antigo baseado na data de atribuição do Item_Ticket
             com_data = [t for t in tickets_do_carregador if t.date]
             if com_data:
-                com_data_sorted = sorted(com_data, key=lambda x: x.date)
+                com_data_sorted = sorted(
+                    com_data,
+                    key=lambda x: (_parse_dt(x.date) or datetime.max)
+                )
                 desde = com_data_sorted[0].date
                 ticket_id = com_data_sorted[0].id
                 # Calcular tempo disponível (restante) com base em actiontime quando disponível
@@ -490,11 +376,11 @@ def get_carregadores() -> CarregadorListaResponse:
                 try:
                     now = datetime.now()
                     dt_ref = _parse_dt(ref_date)
-                    tempo_disponivel_min = max(0, int((now - dt_ref).total_seconds() // 60)) if dt_ref else DEFAULT_MAX_OCCUPANCY_MINUTES
+                    tempo_disponivel_min = max(0, int((now - dt_ref).total_seconds() // 60)) if dt_ref else None
                 except Exception:
-                    tempo_disponivel_min = DEFAULT_MAX_OCCUPANCY_MINUTES
+                    tempo_disponivel_min = None
             else:
-                tempo_disponivel_min = DEFAULT_MAX_OCCUPANCY_MINUTES
+                tempo_disponivel_min = None
             # também expor referência
             desde = None
             ticket_id = None
@@ -532,18 +418,14 @@ def get_carregadores() -> CarregadorListaResponse:
     )
 
 
-def get_carregador_tickets(carregador_id: int) -> List[CarregadorTicket]:
-    """Retorna tickets ativos vinculados ao carregador via Item_Ticket.
-    Usa busca meta; se vazia, aplica fallback consultando os vínculos e lendo cada Ticket.
+def get_carregador_tickets_with_session(client: GLPIClient, token: Optional[str], carregador_id: int) -> List[CarregadorTicket]:
+    """Versão com sessão injetada para evitar múltiplas aberturas durante listagem.
+    Mesma lógica de get_carregador_tickets, reaproveitando client/token existentes.
     """
-    s = _start_session()
-    client: GLPIClient = s["client"]
-    token: Optional[str] = s.get("token")
     if not token:
         return []
 
     # Mapa de datas de atribuição por ticket (via Item_Ticket)
-    # Construir since_map usando sub-recurso Ticket/{id}/Item_Ticket para cada Ticket ativo
     since_map: Dict[int, str] = {}
 
     q = client.build_tickets_ativos_meta_por_carregador_query(carregador_id, token)
@@ -636,13 +518,26 @@ def get_carregador_tickets(carregador_id: int) -> List[CarregadorTicket]:
     return out
 
 
+def get_carregador_tickets(carregador_id: int) -> List[CarregadorTicket]:
+    """Retorna tickets ativos vinculados ao carregador via Item_Ticket.
+    Wrapper que reutiliza sessão/token com get_carregador_tickets_with_session.
+    """
+    s = _start_session()
+    client: GLPIClient = s["client"]
+    token: Optional[str] = s.get("token")
+    if not token:
+        return []
+    return get_carregador_tickets_with_session(client, token, carregador_id)
+
+
 def get_carregadores_ranking(
     inicio: Optional[str] = None,
     fim: Optional[str] = None,
     date_field_name: str = "date_creation",
 ) -> List[CarregadorRankingItem]:
-    """Retorna ranking de carregadores pelo total de vínculos (Item_Ticket) no período.
-    Filtra por `Item_Ticket.<date_field_name>` (ex.: `date_creation` ou `date_mod`).
+    """Retorna ranking de carregadores pelo total de vínculos no período.
+    Período é aplicado em Ticket (date|date_mod|closedate|solvedate) e os vínculos
+    são apurados via meta Item_Ticket (itemtype/items_id). Remove período de Item_Ticket.
     """
     s = _start_session()
     client: GLPIClient = s["client"]
@@ -658,7 +553,7 @@ def get_carregadores_ranking(
         inicio = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
 
     # Lista carregadores e filtra por entidades ativas e validade
-    raw = client.get_all_items(client.itemtype_carregador, range_param="0-499", only_id=False, session_token=token)
+    raw = client.get_all_items(client.itemtype_carregador, range_param="0-999", only_id=False, session_token=token)
     carregadores_rows: List[Dict[str, Any]] = []
     if isinstance(raw, dict) and isinstance(raw.get("data"), list):
         carregadores_rows = [r for r in raw.get("data") if isinstance(r, dict)]
@@ -701,86 +596,30 @@ def get_carregadores_ranking(
             continue
 
     counts: Dict[int, int] = {}
-    # Priorizar campos de data do Ticket (ex.: 'closedate', 'solvedate') para evitar consultas inválidas em Item_Ticket
-    ticket_date_fields = {"closedate", "solvedate"}
-    if str(date_field_name).lower() in ticket_date_fields:
-        # Contar via Tickets do período + sub-recurso Item_Ticket
-        q_t = client.build_tickets_por_periodo_meta_carregador_query(inicio, fim, token, date_field_name)
-        ticket_rows = _safe_search_rows(client, q_t, token)
-        ticket_id_key = client.get_search_option_id("Ticket", "id", token) or "id"
-        for tr in ticket_rows:
+    # Contar sempre via Tickets do período + sub-recurso Item_Ticket
+    q_t = client.build_tickets_por_periodo_meta_carregador_query(inicio, fim, token, date_field_name)
+    ticket_rows = _safe_search_rows(client, q_t, token)
+    ticket_id_key = client.get_search_option_id("Ticket", "id", token) or "id"
+    for tr in ticket_rows:
+        try:
+            tid = tr.get(ticket_id_key) or tr.get("id")
+            tid = int(str(tid)) if tid is not None else None
+        except Exception:
+            tid = None
+        if not tid:
+            continue
+        links = client.list_item_tickets_for_ticket(tid, token) or []
+        for lk in links:
             try:
-                tid = tr.get(ticket_id_key) or tr.get("id")
-                tid = int(str(tid)) if tid is not None else None
-            except Exception:
-                tid = None
-            if not tid:
-                continue
-            links = client.list_item_tickets_for_ticket(tid, token) or []
-            for lk in links:
-                try:
-                    if str(lk.get("itemtype")) != client.itemtype_carregador:
-                        continue
-                    rid = lk.get("items_id")
-                    if rid is None:
-                        continue
-                    cid = int(str(rid))
-                    counts[cid] = counts.get(cid, 0) + 1
-                except Exception:
+                if str(lk.get("itemtype")) != client.itemtype_carregador:
                     continue
-    else:
-        # Buscar vínculos Item_Ticket no período e agregar por items_id
-        q_rank = client.build_item_ticket_ranking_query(inicio, fim, token, date_field_name=date_field_name)
-        rows = _safe_search_rows(client, q_rank, token)
-        items_id_key = client.get_search_option_id("Item_Ticket", "items_id", token) or "items_id"
-        for r in rows:
-            try:
-                rid = r.get(items_id_key) or r.get("items_id")
+                rid = lk.get("items_id")
                 if rid is None:
                     continue
                 cid = int(str(rid))
                 counts[cid] = counts.get(cid, 0) + 1
             except Exception:
                 continue
-
-        # Fallback: se agregação global não retornou nada, contar por carregador individualmente
-        if not counts and carregadores_rows:
-            for row in carregadores_rows:
-                try:
-                    cid = int(str(row.get("id")))
-                except Exception:
-                    continue
-                qlinks = client.build_item_ticket_por_carregador_period_query(cid, inicio, fim, token, date_field_name=date_field_name)
-                links = _safe_search_rows(client, qlinks, token)
-                total = len(links)
-                if total > 0:
-                    counts[cid] = total
-
-        # Fallback 2: se ainda vazio, contar via Tickets do período + sub-recurso Item_Ticket
-        if not counts:
-            q_t = client.build_tickets_por_periodo_meta_carregador_query(inicio, fim, token, date_field_name)
-            ticket_rows = _safe_search_rows(client, q_t, token)
-            ticket_id_key = client.get_search_option_id("Ticket", "id", token) or "id"
-            for tr in ticket_rows:
-                try:
-                    tid = tr.get(ticket_id_key) or tr.get("id")
-                    tid = int(str(tid)) if tid is not None else None
-                except Exception:
-                    tid = None
-                if not tid:
-                    continue
-                links = client.list_item_tickets_for_ticket(tid, token) or []
-                for lk in links:
-                    try:
-                        if str(lk.get("itemtype")) != client.itemtype_carregador:
-                            continue
-                        rid = lk.get("items_id")
-                        if rid is None:
-                            continue
-                        cid = int(str(rid))
-                        counts[cid] = counts.get(cid, 0) + 1
-                    except Exception:
-                        continue
 
     ranking: List[CarregadorRankingItem] = []
     for cid, total in counts.items():

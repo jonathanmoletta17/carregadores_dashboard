@@ -3,11 +3,10 @@
 Este documento consolida as métricas, endpoints e o mapeamento de dados necessários para alimentar o Dashboard de Carregadores a partir do GLPI, servindo de referência para integrações, script-tests e demais IAs envolvidas no projeto (incluindo o Dashboard de Manutenção).
 
 ## Visão Geral
-- Base do backend: `/api/v1`.
+- Base do backend: `/` (sem prefixo global).
 - Endpoints do domínio `carregadores`:
-  - `GET /api/v1/carregadores/stats`
-  - `GET /api/v1/carregadores/ranking?inicio=YYYY-MM-DD&fim=YYYY-MM-DD`
-  - `GET /api/v1/carregadores/lista`
+  - `GET /carregadores/`
+  - `GET /carregadores/ranking?inicio=YYYY-MM-DD&fim=YYYY-MM-DD&date_field=<campo>`
 - Foco de dados: GLPI (o termo "VLPI" mencionado no contexto se refere ao GLPI). Não há menções a PAS no código atual.
 
 ## Tipos e Modelos Esperados
@@ -37,17 +36,13 @@ Este documento consolida as métricas, endpoints e o mapeamento de dados necess�
 ```
 
 ## Endpoints (Backend)
-### `GET /api/v1/carregadores/stats`
-- Sem parâmetros.
-- Retorna: `ChargerStats`.
-
-### `GET /api/v1/carregadores/ranking?inicio&fim`
-- Parâmetros: `inicio`, `fim` (`YYYY-MM-DD`).
-- Retorna: `TechnicianRankingItem[]`.
-
-### `GET /api/v1/carregadores/lista`
+### `GET /carregadores/`
 - Sem parâmetros.
 - Retorna: `ChargerItem[]`.
+
+### `GET /carregadores/ranking`
+- Parâmetros: `inicio`, `fim` (`YYYY-MM-DD`), `date_field` (`date_creation` | `date_mod` | `closedate`).
+- Retorna: `CarregadorRankingItem[]`.
 
 ## Mapeamento para GLPI
 ### Autenticação
@@ -156,7 +151,7 @@ Este documento consolida as métricas, endpoints e o mapeamento de dados necess�
 - Performance: preferir `search` com `forcedisplay` para reduzir joins e latência.
 - Consistência: usar sempre os mesmos campos de datas para cálculos (para disponibilidade, usar `date_creation` do `Item_Ticket`).
 - Ambiente:
-  - Frontend usa `VITE_API_BASE_URL` (default `http://localhost:8000`).
+  - Frontend usa `VITE_API_BASE_URL` (default `http://localhost:8010`).
   - Backend expõe `/api/v1` e tem CORS para `localhost:5001` e `localhost:5173`.
 
 ## Próximos Passos
