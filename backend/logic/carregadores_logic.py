@@ -130,18 +130,48 @@ def _start_session() -> Dict[str, Any]:
     if isinstance(session, dict):
         token = session.get("session_token") or (session.get("session") or {}).get("token")
 
-    # Opcional: alterar entidade ativa se configurado via ambiente
+    # Opcional: alterar entidade ativa da sessão conforme configuração
+    # Isso é necessário em ambientes onde a entidade padrão não contém os objetos Carregador
     try:
-        if token and os.environ.get("GLPI_CHANGE_ENTITY", "0") == "1":
-            ent_id = os.environ.get("FORCE_ENTITY_ID")
-            if ent_id and ent_id.strip().isdigit():
-                url = f"{client.base_url.rstrip('/')}/changeActiveEntities"
-                params = {"entities_id": int(ent_id), "session_write": "true"}
-                r = requests.get(url, headers=client._headers(token), params=params, timeout=client.timeout)
-                if r.status_code != 200:
-                    logger.warning("changeActiveEntities HTTP %s for entities_id=%s", r.status_code, ent_id)
+        change_enabled = os.environ.get("GLPI_CHANGE_ENTITY", "0") == "1"
+        forced_id_env = os.environ.get("FORCE_ENTITY_ID")
+        forced_id: Optional[int] = None
+        if forced_id_env is not None:
+            try:
+                forced_id = int(forced_id_env)
+            except (ValueError, TypeError):
+                forced_id = None
+        if token and change_enabled and forced_id:
+            url = f"{client.base_url.rstrip('/')}/changeActiveEntities"
+            try:
+                # Preferir POST com JSON; alguns GLPI aceitam apenas GET com params
+                r = requests.post(
+                    url,
+                    headers=client._headers(token),
+                    json={"entities_id": [forced_id], "is_recursive": 1},
+                    timeout=client.timeout,
+                )
+                if r.status_code >= 400:
+                    # Fallback para GET com query params
+                    r = requests.get(
+                        url,
+                        headers=client._headers(token),
+                        params={"entities_id": str(forced_id), "is_recursive": "1"},
+                        timeout=client.timeout,
+                    )
+                # Verificar aplicação da alteração
+                active_ids = _get_active_entity_ids(client, token)
+                if forced_id not in active_ids:
+                    logger.warning(
+                        "Active entity change may not have applied. active=%s wanted=%s",
+                        active_ids,
+                        forced_id,
+                    )
+            except requests.exceptions.RequestException:
+                logger.warning("Failed to change active entity to %s", forced_id)
     except Exception:
-        logger.warning("Failed to change active entities; continuing")
+        # Não bloquear sessão caso ocorra falha na mudança de entidade
+        logger.warning("Error while attempting active entity change; proceeding with default entity")
 
     return {"client": client, "token": token}
 
@@ -254,19 +284,83 @@ def get_carregadores() -> CarregadorListaResponse:
     elif isinstance(raw, list):
         carregadores_rows = [r for r in raw if isinstance(r, dict)]
 
-    # Filtrar pela(s) entidade(s) ativa(s), se disponível(s)
-    active_entity_ids = set(_get_active_entity_ids(client, token))
-    if active_entity_ids:
-        filtered_rows: List[Dict[str, Any]] = []
-        for r in carregadores_rows:
-            raw_ent = r.get("entities_id")
-            try:
-                ent_id = int(raw_ent) if raw_ent is not None else None
-            except (ValueError, TypeError):
-                ent_id = None
-            if ent_id is None or ent_id in active_entity_ids:
-                filtered_rows.append(r)
-        carregadores_rows = filtered_rows
+    # Fallback: se a listagem direta não retornou itens, inferir via Item_Ticket
+    if not carregadores_rows:
+        try:
+            itemtype_id = client.get_search_option_id("Item_Ticket", "itemtype", token) or "131"
+            items_id_id = client.get_search_option_id("Item_Ticket", "items_id", token) or "13"
+            q = GLPIClient.GLPIQuery(  # type: ignore[attr-defined]
+                resource="Item_Ticket",
+                criteria=[
+                    # itemtype do vínculo igual ao carregador
+                    GLPIClient.GLPICriterion(field=itemtype_id, operator="equals", value=client.itemtype_carregador),  # type: ignore[attr-defined]
+                ],
+                forcedisplay=[items_id_id, "items_id"],
+                limit=999,
+                offset=0,
+            )
+        except Exception:
+            # Construção defensiva sem IDs dinâmicos
+            q = GLPIClient.GLPIQuery(  # type: ignore[attr-defined]
+                resource="Item_Ticket",
+                criteria=[
+                    GLPIClient.GLPICriterion(field="131", operator="equals", value=client.itemtype_carregador),  # type: ignore[attr-defined]
+                ],
+                forcedisplay=["13", "items_id"],
+                limit=999,
+                offset=0,
+            )
+        try:
+            res = client.search(q, token)
+            rows_it: List[Dict[str, Any]] = []
+            if isinstance(res, dict) and isinstance(res.get("data"), list):
+                rows_it = [r for r in res.get("data") if isinstance(r, dict)]
+            elif isinstance(res, list):
+                rows_it = [r for r in res if isinstance(r, dict)]
+            ids: List[int] = []
+            seen: set = set()
+            for r in rows_it:
+                val = r.get("items_id") or r.get(items_id_id)
+                try:
+                    cid = int(str(val)) if val is not None else None
+                except Exception:
+                    cid = None
+                if cid is not None and cid not in seen:
+                    seen.add(cid)
+                    ids.append(cid)
+            # Ler objetos individualmente para compor linhas compatíveis
+            for cid in ids:
+                try:
+                    url = f"{client.base_url.rstrip('/')}/{client.itemtype_carregador}/{cid}"
+                    r = requests.get(url, headers=client._headers(token), timeout=client.timeout)
+                    if r.status_code == 200:
+                        obj = r.json() or {}
+                        if isinstance(obj, dict):
+                            carregadores_rows.append(obj)
+                except requests.exceptions.RequestException:
+                    continue
+        except Exception:
+            # manter vazio se falhar
+            pass
+
+    # Opcional: filtrar pela(s) entidade(s) ativa(s). Desativado por padrão.
+    try:
+        filter_by_entity = os.environ.get("FILTER_BY_ACTIVE_ENTITY", "0") == "1"
+    except Exception:
+        filter_by_entity = False
+    if filter_by_entity:
+        active_entity_ids = set(_get_active_entity_ids(client, token))
+        if active_entity_ids:
+            filtered_rows: List[Dict[str, Any]] = []
+            for r in carregadores_rows:
+                raw_ent = r.get("entities_id")
+                try:
+                    ent_id = int(raw_ent) if raw_ent is not None else None
+                except (ValueError, TypeError):
+                    ent_id = None
+                if ent_id is None or ent_id in active_entity_ids:
+                    filtered_rows.append(r)
+            carregadores_rows = filtered_rows
 
     # Filtrar itens inválidos (templates/deletados), mantendo simplicidade
     def _row_is_valid(it: Dict[str, Any]) -> bool:
@@ -560,17 +654,23 @@ def get_carregadores_ranking(
     elif isinstance(raw, list):
         carregadores_rows = [r for r in raw if isinstance(r, dict)]
 
-    active_entity_ids = set(_get_active_entity_ids(client, token))
-    if active_entity_ids:
-        tmp: List[Dict[str, Any]] = []
-        for r in carregadores_rows:
-            try:
-                ent_id = int(str(r.get("entities_id"))) if r.get("entities_id") is not None else None
-            except Exception:
-                ent_id = None
-            if ent_id is None or ent_id in active_entity_ids:
-                tmp.append(r)
-        carregadores_rows = tmp
+    # Opcional: filtrar pela(s) entidade(s) ativa(s). Desativado por padrão.
+    try:
+        filter_by_entity = os.environ.get("FILTER_BY_ACTIVE_ENTITY", "0") == "1"
+    except Exception:
+        filter_by_entity = False
+    if filter_by_entity:
+        active_entity_ids = set(_get_active_entity_ids(client, token))
+        if active_entity_ids:
+            tmp: List[Dict[str, Any]] = []
+            for r in carregadores_rows:
+                try:
+                    ent_id = int(str(r.get("entities_id"))) if r.get("entities_id") is not None else None
+                except Exception:
+                    ent_id = None
+                if ent_id is None or ent_id in active_entity_ids:
+                    tmp.append(r)
+            carregadores_rows = tmp
 
     def _row_is_valid(it: Dict[str, Any]) -> bool:
         try:
@@ -596,17 +696,40 @@ def get_carregadores_ranking(
             continue
 
     counts: Dict[int, int] = {}
-    # Contar sempre via Tickets do período + sub-recurso Item_Ticket
-    q_t = client.build_tickets_por_periodo_meta_carregador_query(inicio, fim, token, date_field_name)
-    ticket_rows = _safe_search_rows(client, q_t, token)
+    # Primeiro: contar via Tickets no período (closedate/solvedate) + sub-recurso Item_Ticket, filtrando por status 5 (solucionado) e 6 (fechado)
+    allowed_status = {5, 6}
+    q_closed = client.build_tickets_por_periodo_meta_carregador_query(inicio, fim, token, "closedate")
+    q_solved = client.build_tickets_por_periodo_meta_carregador_query(inicio, fim, token, "solvedate")
+    rows_closed = _safe_search_rows(client, q_closed, token)
+    rows_solved = _safe_search_rows(client, q_solved, token)
+    # Unir resultados por ID
     ticket_id_key = client.get_search_option_id("Ticket", "id", token) or "id"
-    for tr in ticket_rows:
+    by_id: Dict[int, Dict[str, Any]] = {}
+    for tr in (rows_closed or []):
         try:
             tid = tr.get(ticket_id_key) or tr.get("id")
             tid = int(str(tid)) if tid is not None else None
         except Exception:
             tid = None
-        if not tid:
+        if tid is None:
+            continue
+        by_id[tid] = tr
+    for tr in (rows_solved or []):
+        try:
+            tid = tr.get(ticket_id_key) or tr.get("id")
+            tid = int(str(tid)) if tid is not None else None
+        except Exception:
+            tid = None
+        if tid is None:
+            continue
+        by_id[tid] = tr
+    for tid, tr in by_id.items():
+        try:
+            st_raw = tr.get("status")
+            st = int(st_raw) if st_raw is not None else None
+        except Exception:
+            st = None
+        if st not in allowed_status:
             continue
         links = client.list_item_tickets_for_ticket(tid, token) or []
         for lk in links:
@@ -621,10 +744,76 @@ def get_carregadores_ranking(
             except Exception:
                 continue
 
+    # Removido fallback por Item_Ticket com período direto (não atende ao filtro por solucionados/fechados)
+
+    # Fallback (robusto): se ainda não houver contagens, contar vínculos por carregador e validar período usando datas de fechamento/solução do Ticket (status 5/6)
+    if not counts:
+        try:
+            # Construir limites do período para comparação
+            begin_dt = _parse_dt(f"{inicio} 00:00:00") if inicio else None
+            end_dt = _parse_dt(f"{fim} 23:59:59") if fim else None
+            # ID de chave para tickets_id em Item_Ticket
+            tickets_id_key = client.get_search_option_id("Item_Ticket", "tickets_id", token) or "3"
+            for cid in list(nome_por_id.keys()):
+                links_q = client.build_item_ticket_por_carregador_query(cid, token)
+                links = _safe_search_rows(client, links_q, token)
+                for lk in links:
+                    try:
+                        tid_val = lk.get("tickets_id") or lk.get(tickets_id_key)
+                        if tid_val is None:
+                            continue
+                        tid = int(str(tid_val))
+                    except Exception:
+                        continue
+                    # Ler o Ticket e validar data no período
+                    try:
+                        url = f"{client.base_url.rstrip('/')}/Ticket/{tid}"
+                        r = requests.get(url, headers=client._headers(token), timeout=client.timeout)
+                        if r.status_code != 200:
+                            continue
+                        t = r.json() or {}
+                        # Filtrar por status 5/6
+                        try:
+                            st = int(t.get("status")) if t.get("status") is not None else None
+                        except Exception:
+                            st = None
+                        if st not in allowed_status:
+                            continue
+                        # Usar datas de fechamento/solução
+                        ref = t.get("closedate") or t.get("solvedate")
+                        dt = _parse_dt(ref)
+                        if dt is None:
+                            continue
+                        if begin_dt and dt < begin_dt:
+                            continue
+                        if end_dt and dt > end_dt:
+                            continue
+                        counts[cid] = counts.get(cid, 0) + 1
+                    except requests.exceptions.RequestException:
+                        continue
+        except Exception:
+            pass
+
     ranking: List[CarregadorRankingItem] = []
-    for cid, total in counts.items():
-        nome = nome_por_id.get(cid, f"Carregador {cid}")
-        ranking.append(CarregadorRankingItem(id=cid, nome=nome, tickets_atribuidos=total))
+    # Se ainda não houver contagens, retornar todos os carregadores com zero para garantir apresentação em tela
+    if not counts:
+        for cid, nome in nome_por_id.items():
+            ranking.append(CarregadorRankingItem(id=cid, nome=nome or f"Carregador {cid}", tickets_atribuidos=0))
+    else:
+        for cid, total in counts.items():
+            nome = nome_por_id.get(cid)
+            if not nome:
+                # Fallback: tentar ler nome diretamente do objeto
+                try:
+                    url = f"{client.base_url.rstrip('/')}/{client.itemtype_carregador}/{cid}"
+                    r = requests.get(url, headers=client._headers(token), timeout=client.timeout)
+                    if r.status_code == 200:
+                        js = r.json() or {}
+                        nome = js.get("name") or nome
+                except requests.exceptions.RequestException:
+                    pass
+            nome = nome or f"Carregador {cid}"
+            ranking.append(CarregadorRankingItem(id=cid, nome=nome, tickets_atribuidos=total))
 
     # Ordenar por total desc e por nome asc como tie-breaker
     ranking.sort(key=lambda x: (-x.tickets_atribuidos, x.nome))

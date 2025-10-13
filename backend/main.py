@@ -32,7 +32,7 @@ setup_logging()
 load_env_files()
 
 from backend.api import carregadores_router
-from backend.logic.carregadores_logic import get_carregadores
+from backend.logic.carregadores_logic import get_carregadores, _start_session, _get_active_entity_ids
 
 app = FastAPI(title="Dashboard Carregadores")
 
@@ -63,10 +63,18 @@ app.include_router(carregadores_router.router)
 def health() -> dict:
     itens_resp = get_carregadores()
     occ = sum(1 for it in itens_resp.itens if it.ocupado)
+    # Diagnóstico leve: base GLPI e entidades ativas
+    sess = _start_session()
+    client = sess["client"]
+    token = sess.get("token")
+    active_entities = _get_active_entity_ids(client, token)
     return {
         "status": "ok",
         "force_entity_id": os.environ.get("FORCE_ENTITY_ID"),
         "glpi_occupied_status": os.environ.get("GLPI_OCCUPIED_STATUS", "2,3,4"),
         "qtd_carregadores": len(itens_resp.itens),
         "qtd_ocupados": occ,
+        "glpi_base_url": client.base_url,
+        "glpi_itemtype_carregador": client.itemtype_carregador,
+        "active_entities": active_entities,
     }

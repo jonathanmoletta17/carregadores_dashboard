@@ -1,10 +1,8 @@
 import type { ChargerItem, TechnicianRankingItem, CarregadorRankingItem } from '../types/api.d';
-import * as mock from './mock';
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 // Corrige interpretação de boolean: 'false' (string) não deve ativar mock
 const rawUseMock = (import.meta.env.VITE_USE_MOCK ?? '').toString().toLowerCase();
-const USE_MOCK = rawUseMock === 'true';
 
 type BackendCarregadorItem = {
   id: number;
@@ -37,7 +35,6 @@ function minutesSince(iso: string | null): number | null {
 }
 
 export async function fetchChargersList(): Promise<ChargerItem[]> {
-  if (USE_MOCK) return mock.fetchChargersList();
   const url = `${API_BASE}/carregadores/`;
   const response = await fetch(url);
   if (!response.ok) throw new Error('Erro ao consultar lista de carregadores.');
@@ -63,7 +60,6 @@ type BackendTechnicianRankingItem = {
 };
 
 export async function fetchTechnicianRanking(inicio?: string, fim?: string): Promise<TechnicianRankingItem[]> {
-  if (USE_MOCK) return mock.fetchTechnicianRanking(inicio || '', fim || '');
   const params = new URLSearchParams();
   if (inicio) params.set('inicio', inicio);
   if (fim) params.set('fim', fim);
@@ -82,11 +78,6 @@ type BackendCarregadorRankingItem = {
 };
 
 export async function fetchChargersRanking(inicio?: string, fim?: string, date_field: string = 'date_creation'): Promise<CarregadorRankingItem[]> {
-  if (USE_MOCK) {
-    // Reutiliza mock de técnicos apenas para manter UI funcionando em modo mock
-    const mocked = await mock.fetchTechnicianRanking(inicio || '', fim || '');
-    return mocked.map((m, idx) => ({ id: idx + 1, nome: m.tecnico, tickets_atribuidos: m.tickets_atribuidos }));
-  }
   const params = new URLSearchParams();
   if (inicio) params.set('inicio', inicio);
   if (fim) params.set('fim', fim);

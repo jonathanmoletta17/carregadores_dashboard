@@ -1,6 +1,6 @@
 import os
-import json
-from urllib.parse import urlencode
+import logging
+from time import perf_counter
 import requests
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Union, Tuple
@@ -28,6 +28,7 @@ class GLPIQuery:
 
 class GLPIClient:
     def __init__(self) -> None:
+        self._logger = logging.getLogger(__name__)
         # Aceita nomes alternativos vindos do usuário: API_URL, APP_TOKEN, USER_TOKEN
         self._raw_base = (
             os.environ.get("GLPI_BASE_URL")
@@ -44,7 +45,6 @@ class GLPIClient:
             or os.environ.get("USER_TOKEN")
             or "<USER_TOKEN>"
         )
-        self.change_entity_enabled = os.environ.get("GLPI_CHANGE_ENTITY", "0") == "1"
         # Itemtype real identificado: PluginGenericobjectCarregador
         self.itemtype_carregador = os.environ.get(
             "GLPI_ITEMTYPE_CARREGADOR", "PluginGenericobjectCarregador"
@@ -254,9 +254,25 @@ class GLPIClient:
         params = self._to_params_with_ids(query, session_token)
         if self.with_subentities:
             params["withsubentities"] = "1"
-        r = requests.get(url, headers=self._headers(session_token), params=params, timeout=self.timeout)
-        r.raise_for_status()
-        return r.json()
+        t0 = perf_counter()
+        try:
+            r = requests.get(url, headers=self._headers(session_token), params=params, timeout=self.timeout)
+            r.raise_for_status()
+            res = r.json()
+            # Observabilidade: latência e tamanho de resposta
+            dur_ms = (perf_counter() - t0) * 1000.0
+            rows = 0
+            if isinstance(res, dict) and isinstance(res.get("data"), list):
+                rows = len(res.get("data") or [])
+            elif isinstance(res, list):
+                rows = len(res)
+            self._logger.debug("GLPI search %s ok in %.1fms rows=%d sub=%s", query.resource, dur_ms, rows, "1" if self.with_subentities else "0")
+            return res
+        except requests.exceptions.RequestException as ex:
+            dur_ms = (perf_counter() - t0) * 1000.0
+            status = getattr(ex.response, "status_code", None) if hasattr(ex, "response") else None
+            self._logger.warning("GLPI search %s failed in %.1fms status=%s", query.resource, dur_ms, status)
+            raise
 
     def build_tickets_por_periodo_meta_por_carregador_query(
         self,
@@ -332,18 +348,25 @@ class GLPIClient:
         Retorna lista de dicts, cada um contendo campos do Item_Ticket.
         Compatível com retornos em forma de dict {data: [...]} ou lista direta.
         """
+        t0 = perf_counter()
         try:
             url = f"{self.base_url.rstrip('/')}/Ticket/{int(str(ticket_id))}/Item_Ticket"
             r = requests.get(url, headers=self._headers(session_token), timeout=self.timeout)
             if r.status_code != 200:
+                self._logger.warning("Item_Ticket list for ticket %s failed status=%s", ticket_id, r.status_code)
                 return []
             js = r.json() or {}
+            rows: List[Dict[str, Any]] = []
             if isinstance(js, dict) and isinstance(js.get("data"), list):
-                return [row for row in js.get("data") if isinstance(row, dict)]
-            if isinstance(js, list):
-                return [row for row in js if isinstance(row, dict)]
-            return []
-        except Exception:
+                rows = [row for row in js.get("data") if isinstance(row, dict)]
+            elif isinstance(js, list):
+                rows = [row for row in js if isinstance(row, dict)]
+            dur_ms = (perf_counter() - t0) * 1000.0
+            self._logger.debug("Item_Ticket list for ticket %s ok in %.1fms rows=%d", ticket_id, dur_ms, len(rows))
+            return rows
+        except Exception as ex:
+            dur_ms = (perf_counter() - t0) * 1000.0
+            self._logger.warning("Item_Ticket list for ticket %s failed in %.1fms err=%s", ticket_id, dur_ms, type(ex).__name__)
             return []
 
 
@@ -371,26 +394,6 @@ class GLPIClient:
 
     # Removida: build_ranking_query (ranking de técnicos)
 
-    def build_lista_carregadores_query(self) -> GLPIQuery:
-        forcedisplay = ["id", "name", "locations_id"]
-        return GLPIQuery(resource=self.itemtype_carregador, forcedisplay=forcedisplay, limit=500)
-
-    def build_get_all_items_curl(
-        self,
-        itemtype: Optional[str] = None,
-        range_param: str = "0-999",
-        only_id: bool = False,
-        session_token: Optional[str] = None,
-    ) -> str:
-        """Retorna cURL para GET de todos itens do itemtype com paginação."""
-        it = itemtype or self.itemtype_carregador
-        url = f"{self.base_url.rstrip('/')}/{it}?range={range_param}"
-        if only_id:
-            url += "&only_id=1"
-        headers = [f"-H \"App-Token: {self.app_token}\""]
-        if session_token:
-            headers.append(f"-H \"Session-Token: {session_token}\"")
-        return f"curl -s {' '.join(headers)} \"{url}\""
 
     def build_item_ticket_por_carregador_query(self, item_id: Union[str, int], session_token: Optional[str] = None) -> GLPIQuery:
         """Busca associações em Item_Ticket para um carregador específico usando IDs reais de campos."""
@@ -426,105 +429,49 @@ class GLPIClient:
         ]
         return GLPIQuery(resource="Item_Ticket", criteria=criteria, forcedisplay=forcedisplay, limit=200)
 
-    def build_item_ticket_por_carregador_period_query(
+
+    def build_item_ticket_por_periodo_query(
         self,
-        item_id: Union[str, int],
-        inicio: str,
-        fim: str,
+        inicio: Optional[str] = None,
+        fim: Optional[str] = None,
         session_token: Optional[str] = None,
         date_field_name: Optional[str] = None,
     ) -> GLPIQuery:
-        """Busca associações Item_Ticket para um carregador com filtro por período no campo escolhido.
-        Campo de data padrão: `date_creation`. Alternativa: `date_mod`.
+        """Constrói consulta em Item_Ticket por período para itemtype Carregador.
+        Usa date_mod como padrão para período; se disponível, respeita o campo solicitado.
+        Retorna linhas contendo pelo menos items_id para contagem por carregador.
         """
-        itemtype_id = "131"       # Item_Ticket.itemtype
-        items_id_id = "13"        # Item_Ticket.items_id
-        id_id = "1"               # Item_Ticket.id
-        tickets_id_id = "3"       # Item_Ticket.tickets_id
-        date_creation_id = "15"   # Item_Ticket.date_creation
-        date_mod_id = "16"        # Item_Ticket.date_mod
-        chosen_date_field = date_field_name or "date_creation"
-        chosen_date_field_id: str = chosen_date_field
-        if session_token:
-            itemtype_id = self.get_search_option_id("Item_Ticket", "itemtype", session_token) or itemtype_id
-            items_id_id = self.get_search_option_id("Item_Ticket", "items_id", session_token) or items_id_id
-            id_id = self.get_search_option_id("Item_Ticket", "id", session_token) or id_id
-            tickets_id_id = self.get_search_option_id("Item_Ticket", "tickets_id", session_token) or tickets_id_id
-            date_creation_id = self.get_search_option_id("Item_Ticket", "date_creation", session_token) or date_creation_id
-            date_mod_id = self.get_search_option_id("Item_Ticket", "date_mod", session_token) or date_mod_id
-            chosen_date_field_id = self.get_search_option_id("Item_Ticket", chosen_date_field, session_token) or chosen_date_field
-        criteria = [
-            GLPICriterion(field=itemtype_id, operator="equals", value=self.itemtype_carregador),
-            GLPICriterion(field=items_id_id, operator="equals", value=item_id, link="AND"),
-            GLPICriterion(field=chosen_date_field_id, operator="morethan", value=inicio, link="AND"),
-            GLPICriterion(field=chosen_date_field_id, operator="lessthan", value=fim, link="AND"),
-        ]
-        forcedisplay = [
-            id_id,
-            tickets_id_id,
-            items_id_id,
-            date_creation_id,
-            date_mod_id,
-            "id",
-            "tickets_id",
-            "items_id",
-            "date_creation",
-            "date_mod",
-        ]
-        return GLPIQuery(resource="Item_Ticket", criteria=criteria, forcedisplay=forcedisplay, limit=200)
-
-    def build_item_ticket_ranking_query(
-        self,
-        inicio: str,
-        fim: str,
-        session_token: Optional[str] = None,
-        date_field_name: Optional[str] = None,
-    ) -> GLPIQuery:
-        """Constroi uma busca de Item_Ticket para ranking de carregadores com filtro por período.
-        Filtra por `Item_Ticket.itemtype == PluginGenericobjectCarregador` e por data no campo escolhido
-        (ex.: `date_creation` ou `date_mod`).
-        """
-        # Defaults (literais), substituídos por IDs reais quando possível
-        itemtype_id = "131"       # Item_Ticket.itemtype
-        items_id_id = "13"        # Item_Ticket.items_id
-        id_id = "1"               # Item_Ticket.id
-        tickets_id_id = "3"       # Item_Ticket.tickets_id
-        date_creation_id = "15"   # Item_Ticket.date_creation
-        date_mod_id = "16"        # Item_Ticket.date_mod
-        chosen_date_field = date_field_name or "date_creation"
-        chosen_date_field_id: str = chosen_date_field
-
+        # IDs padrão de Item_Ticket
+        itemtype_id = "131"
+        items_id_id = "13"
+        date_creation_id = "15"
+        date_mod_id = "16"
+        chosen = (date_field_name or "date_mod").strip()
+        chosen_id: str = chosen
         if session_token:
             try:
                 itemtype_id = self.get_search_option_id("Item_Ticket", "itemtype", session_token) or itemtype_id
                 items_id_id = self.get_search_option_id("Item_Ticket", "items_id", session_token) or items_id_id
-                id_id = self.get_search_option_id("Item_Ticket", "id", session_token) or id_id
-                tickets_id_id = self.get_search_option_id("Item_Ticket", "tickets_id", session_token) or tickets_id_id
                 date_creation_id = self.get_search_option_id("Item_Ticket", "date_creation", session_token) or date_creation_id
                 date_mod_id = self.get_search_option_id("Item_Ticket", "date_mod", session_token) or date_mod_id
-                # Campo de data escolhido
-                chosen_date_field_id = self.get_search_option_id("Item_Ticket", chosen_date_field, session_token) or chosen_date_field
+                chosen_id = (
+                    self.get_search_option_id("Item_Ticket", chosen, session_token)
+                    or (date_mod_id if chosen == "date_mod" else date_creation_id)
+                )
             except Exception:
                 pass
 
-        criteria = [
+        criteria: List[GLPICriterion] = [
             GLPICriterion(field=itemtype_id, operator="equals", value=self.itemtype_carregador),
-            GLPICriterion(field=chosen_date_field_id, operator="morethan", value=inicio, link="AND"),
-            GLPICriterion(field=chosen_date_field_id, operator="lessthan", value=fim, link="AND"),
         ]
-        forcedisplay = [
-            id_id,
-            tickets_id_id,
-            items_id_id,
-            date_creation_id,
-            date_mod_id,
-            "id",
-            "tickets_id",
-            "items_id",
-            "date_creation",
-            "date_mod",
-        ]
-        return GLPIQuery(resource="Item_Ticket", criteria=criteria, forcedisplay=forcedisplay, limit=2000)
+        if inicio:
+            criteria.append(GLPICriterion(field=chosen_id, operator="morethan", value=inicio, link="AND"))
+        if fim:
+            criteria.append(GLPICriterion(field=chosen_id, operator="lessthan", value=fim, link="AND"))
+
+        forcedisplay = [items_id_id, "items_id"]
+        return GLPIQuery(resource="Item_Ticket", criteria=criteria, forcedisplay=forcedisplay, limit=1000)
+
 
     def build_tickets_por_periodo_meta_carregador_query(
         self,
@@ -574,12 +521,14 @@ class GLPIClient:
             except Exception:
                 pass
 
+        # Construir intervalo inclusivo com hora completa para evitar truncamentos
+        begin = f"{inicio} 00:00:00" if inicio else ""
+        end = f"{fim} 23:59:59" if fim else ""
+        # Critérios: apenas período. A associação ao Carregador será verificada
+        # posteriormente via sub-recurso Ticket/{id}/Item_Ticket, garantindo
+        # compatibilidade mesmo quando o meta filtro não retornar nada.
         criteria = [
-            # Meta: Ticket vinculado a um carregador
-            GLPICriterion(field=itemtype_id_item_ticket, operator="equals", value=self.itemtype_carregador, meta=True, itemtype="Item_Ticket"),
-            # Período no campo escolhido
-            GLPICriterion(field=chosen_id, operator="morethan", value=inicio, link="AND"),
-            GLPICriterion(field=chosen_id, operator="lessthan", value=fim, link="AND"),
+            GLPICriterion(field=chosen_id, operator="between", value={"begin": begin, "end": end}),
         ]
 
         forcedisplay = [

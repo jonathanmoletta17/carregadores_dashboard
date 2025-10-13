@@ -10,6 +10,8 @@ import { DateRangePicker } from "./components/DateRangePicker";
 export default function CarregadoresDashboard() {
   const [chargersList, setChargersList] = useState<ChargerItem[] | null>(null);
   const [chargerRanking, setChargerRanking] = useState<CarregadorRankingItem[] | null>(null);
+  const [loading, setLoading] = useState<{ list: boolean; ranking: boolean }>({ list: false, ranking: false });
+  const [error, setError] = useState<{ list: string | null; ranking: string | null }>({ list: null, ranking: null });
   const [time, setTime] = useState<Date>(new Date());
   const refreshInFlight = useRef(false);
   const [range, setRange] = useState<{ inicio: string; fim: string }>(() => {
@@ -37,13 +39,30 @@ export default function CarregadoresDashboard() {
   // Atualiza dados manualmente
 
   const loadDashboardData = async () => {
+    // Lista de carregadores
     try {
+      setLoading((l) => ({ ...l, list: true }));
+      setError((e) => ({ ...e, list: null }));
       const lista = await fetchChargersList();
       setChargersList(lista);
+    } catch (err) {
+      console.error('Falha ao buscar lista de carregadores:', err);
+      setError((e) => ({ ...e, list: 'Falha ao carregar lista de carregadores.' }));
+    } finally {
+      setLoading((l) => ({ ...l, list: false }));
+    }
+
+    // Ranking de carregadores
+    try {
+      setLoading((l) => ({ ...l, ranking: true }));
+      setError((e) => ({ ...e, ranking: null }));
       const ranking = await fetchChargersRanking(range.inicio, range.fim, 'date_creation');
       setChargerRanking(ranking);
     } catch (err) {
-      console.error('Falha ao buscar lista de carregadores:', err);
+      console.error('Falha ao buscar ranking de carregadores:', err);
+      setError((e) => ({ ...e, ranking: 'Falha ao carregar ranking de carregadores.' }));
+    } finally {
+      setLoading((l) => ({ ...l, ranking: false }));
     }
   };
 
@@ -157,7 +176,15 @@ export default function CarregadoresDashboard() {
                       </tr>
                     </thead>
                     <tbody>
-                      {chargersList && chargersList.length > 0 ? (
+                      {loading.list ? (
+                        <tr>
+                          <td colSpan={5} className="py-8 text-center text-gray-500">Carregando…</td>
+                        </tr>
+                      ) : error.list ? (
+                        <tr>
+                          <td colSpan={5} className="py-8 text-center text-red-600">{error.list}</td>
+                        </tr>
+                      ) : chargersList && chargersList.length > 0 ? (
                         chargersList.map((charger, idx) => (
                           <tr key={idx} className="border-b border-gray-100 hover:bg-gray-50">
                             <td className="py-3 px-4 text-sm font-medium text-gray-900">{charger.nome}</td>
@@ -240,7 +267,15 @@ export default function CarregadoresDashboard() {
                       </tr>
                     </thead>
                     <tbody>
-                      {rankingMerged && rankingMerged.length > 0 ? (
+                      {loading.ranking ? (
+                        <tr>
+                          <td colSpan={2} className="py-8 text-center text-gray-500">Carregando…</td>
+                        </tr>
+                      ) : error.ranking ? (
+                        <tr>
+                          <td colSpan={2} className="py-8 text-center text-red-600">{error.ranking}</td>
+                        </tr>
+                      ) : rankingMerged && rankingMerged.length > 0 ? (
                         rankingMerged.slice(0, 10).map((row, idx) => (
                           <tr key={idx} className="border-b border-gray-100 hover:bg-gray-50">
                             <td className="py-3 px-4 text-sm font-medium text-gray-900">{row.nome}</td>
